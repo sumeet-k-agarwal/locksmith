@@ -10,6 +10,9 @@
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
 
+# Import full PATH and env vars from user's login shell (zsh)
+eval "$(/bin/zsh -lic 'echo "export PATH=\"$PATH\""; env' 2>/dev/null | grep -E '^(export PATH=|AWS_|GCP_|GOOGLE_|CLOUDSDK_|GITHUB_|AXIOM_|NOTION_)' | sed 's/^\([A-Z_]*=\)/export \1/')"
+
 ICON_DIR="$HOME/.config/locksmith/icons"
 CONFIG_FILE="$HOME/.config/locksmith/config"
 PLUGIN_PATH="${SWIFTBAR_PLUGIN_PATH:-$HOME/Library/Application Support/SwiftBar/Plugins/locksmith.1h.sh}"
@@ -289,12 +292,22 @@ for svc in $ALL_SERVICES; do
 ${si} ${padded} — ${detail} | image=${icon} width=18 height=18 font=Menlo size=13"
 
     if [ "$status" != "ok" ] && [ -n "$fix" ]; then
-        script="/tmp/locksmith-fix-${name}.sh"
-        echo "#!/bin/bash" > "$script"
-        echo "$fix" >> "$script"
+        script="/tmp/locksmith-fix-${name}.command"
+        cat > "$script" <<FIXEOF
+#!/bin/bash
+export PATH="/opt/homebrew/bin:/usr/local/bin:\$PATH"
+$fix
+"$HOME/Library/Application Support/SwiftBar/Plugins/locksmith.1h.sh"
+osascript -e 'tell app "Terminal" to close front window' 2>/dev/null &
+exit 0
+FIXEOF
         chmod +x "$script"
+        opener="/tmp/locksmith-open-${name}.sh"
+        echo "#!/bin/bash" > "$opener"
+        echo "open \"$script\"" >> "$opener"
+        chmod +x "$opener"
         items="${items}
---🔄 Fix: ${fix} | bash=${script} terminal=true refresh=true"
+--🔄 Fix: ${fix} | bash=${opener} terminal=false refresh=true"
     fi
 
     items="${items}
