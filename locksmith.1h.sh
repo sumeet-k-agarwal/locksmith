@@ -77,6 +77,7 @@ best=-1
 for f in glob.glob(os.path.expanduser('~/.aws/sso/cache/*.json')):
     try:
         d=json.load(open(f))
+        if 'accessToken' not in d: continue
         exp=d.get('expiresAt','')
         if not exp: continue
         e=datetime.fromisoformat(exp.replace('Z','+00:00'))
@@ -256,6 +257,91 @@ is_cred_service() {
     case "$1" in aws|gcp|github|axiom|workos) return 0;; *) return 1;; esac
 }
 
+# --- Browser auto-click scripts for auth flows (Chrome AppleScript) ---
+
+write_autoclick_scripts() {
+    cat > /tmp/locksmith-autoclick-aws.applescript <<'AWSEOF'
+on run
+    delay 4
+    tell application "Google Chrome"
+        repeat 30 times
+            try
+                set pageURL to URL of active tab of front window
+                if pageURL contains "device.sso" then
+                    delay 1
+                    execute active tab of front window javascript "var b=document.querySelector('#cli_verification_btn'); if(b) b.click();"
+                    delay 3
+                    execute active tab of front window javascript "var b=document.querySelector('#cli_login_button'); if(b) b.click();"
+                    delay 2
+                    execute active tab of front window javascript "window.close();"
+                    return
+                end if
+            end try
+            delay 1
+        end repeat
+    end tell
+end run
+AWSEOF
+
+    cat > /tmp/locksmith-autoclick-gcp.applescript <<'GCPEOF'
+on run
+    delay 4
+    tell application "Google Chrome"
+        -- Phase 1: wait for account picker and click the @factory.ai account
+        repeat 30 times
+            try
+                set pageURL to URL of active tab of front window
+                if pageURL contains "accounts.google.com" then
+                    delay 1
+                    execute active tab of front window javascript "
+                        (function() {
+                            // Try data-email attribute first
+                            var els = document.querySelectorAll('[data-email],[data-identifier]');
+                            for (var i = 0; i < els.length; i++) {
+                                var e = els[i].getAttribute('data-email') || els[i].getAttribute('data-identifier') || '';
+                                if (e.indexOf('@factory.ai') !== -1) { els[i].click(); return; }
+                            }
+                            // Fallback: find by visible email text and click closest clickable ancestor
+                            var leaves = document.querySelectorAll('*');
+                            for (var i = 0; i < leaves.length; i++) {
+                                var el = leaves[i];
+                                if (el.children.length === 0 && el.textContent.indexOf('@factory.ai') !== -1) {
+                                    var target = el.closest('li, a, [role=\"link\"], [data-authuser], [tabindex=\"0\"]');
+                                    if (target) { target.click(); return; }
+                                    el.parentElement.click(); return;
+                                }
+                            }
+                        })();
+                    "
+                    exit repeat
+                end if
+            end try
+            delay 1
+        end repeat
+        -- Phase 2: click through consent/allow buttons until redirected away
+        repeat 20 times
+            delay 2
+            try
+                set pageURL to URL of active tab of front window
+                if pageURL does not contain "accounts.google.com" then exit repeat
+                execute active tab of front window javascript "
+                    (function() {
+                        var btns = document.querySelectorAll('button, input[type=\"submit\"]');
+                        for (var i = 0; i < btns.length; i++) {
+                            var t = (btns[i].textContent || btns[i].value || '').trim();
+                            if (t === 'Allow' || t === 'Continue' || t === 'Sign in') { btns[i].click(); return; }
+                        }
+                    })();
+                "
+            end try
+        end repeat
+    end tell
+end run
+GCPEOF
+}
+
+write_autoclick_scripts
+
 # --- Run checks and render ---
 
 issues=0
@@ -265,23 +351,37 @@ first=true
 for svc in $ALL_SERVICES; do
     is_enabled "$svc" || continue
 
-    result=$(check_${svc})
-    status="${result%%|*}"
-    detail="${result#*|}"
     name=$(display_name "$svc")
     fix=$(fix_cmd "$svc")
     padded=$(printf "%-8s" "$name")
     icon=$(icon_b64 "$svc")
 
-    case "$status" in
-        ok)      si="✅" ;;
-        warn)    si="🟡" ;;
-        expired) si="🔴" ;;
-        missing) si="🔴" ;;
-        *)       si="⚠️" ;;
-    esac
+    # If auth is in progress, skip the check and show spinner
+    # But if the sentinel file is stale (>5 min), remove it (user likely closed terminal)
+    if [ -f "/tmp/locksmith-auth-${svc}" ]; then
+        file_age=$(( $(date +%s) - $(stat -f %m "/tmp/locksmith-auth-${svc}") ))
+        if [ "$file_age" -gt 300 ]; then
+            rm -f "/tmp/locksmith-auth-${svc}"
+        fi
+    fi
+    if [ -f "/tmp/locksmith-auth-${svc}" ]; then
+        si="⏳"
+        detail="Authenticating..."
+        status="checking"
+    else
+        result=$(check_${svc})
+        status="${result%%|*}"
+        detail="${result#*|}"
+        case "$status" in
+            ok)      si="✅" ;;
+            warn)    si="🟡" ;;
+            expired) si="🔴" ;;
+            missing) si="🔴" ;;
+            *)       si="⚠️" ;;
+        esac
+    fi
 
-    if is_cred_service "$svc" && [ "$status" != "ok" ]; then
+    if is_cred_service "$svc" && [ "$status" != "ok" ] && [ "$status" != "checking" ]; then
         issues=$((issues + 1))
     fi
 
@@ -291,23 +391,57 @@ for svc in $ALL_SERVICES; do
     items="${items}
 ${si} ${padded} — ${detail} | image=${icon} width=18 height=18 font=Menlo size=13"
 
-    if [ "$status" != "ok" ] && [ -n "$fix" ]; then
-        script="/tmp/locksmith-fix-${name}.command"
-        cat > "$script" <<FIXEOF
+    if is_cred_service "$svc" && [ -n "$fix" ] && [ "$status" != "checking" ]; then
+        script="/tmp/locksmith-fix-${svc}.command"
+        case "$svc" in
+            aws|gcp)
+                cat > "$script" <<FIXEOF
 #!/bin/bash
+cleanup() {
+    rm -f "/tmp/locksmith-auth-${svc}"
+    open "swiftbar://refreshplugin?name=locksmith"
+}
+trap cleanup EXIT HUP INT TERM
 export PATH="/opt/homebrew/bin:/usr/local/bin:\$PATH"
-$fix
-"$HOME/Library/Application Support/SwiftBar/Plugins/locksmith.1h.sh"
+${fix} &
+CMD_PID=\$!
+( osascript /tmp/locksmith-autoclick-${svc}.applescript 2>/dev/null ) &
+wait \$CMD_PID
 osascript -e 'tell app "Terminal" to close front window' 2>/dev/null &
 exit 0
 FIXEOF
+                ;;
+            *)
+                cat > "$script" <<FIXEOF
+#!/bin/bash
+cleanup() {
+    rm -f "/tmp/locksmith-auth-${svc}"
+    open "swiftbar://refreshplugin?name=locksmith"
+}
+trap cleanup EXIT HUP INT TERM
+export PATH="/opt/homebrew/bin:/usr/local/bin:\$PATH"
+${fix}
+osascript -e 'tell app "Terminal" to close front window' 2>/dev/null &
+exit 0
+FIXEOF
+                ;;
+        esac
         chmod +x "$script"
-        opener="/tmp/locksmith-open-${name}.sh"
-        echo "#!/bin/bash" > "$opener"
-        echo "open \"$script\"" >> "$opener"
+        opener="/tmp/locksmith-open-${svc}.sh"
+        cat > "$opener" <<OPEOF
+#!/bin/bash
+touch "/tmp/locksmith-auth-${svc}"
+open "swiftbar://refreshplugin?name=locksmith"
+open "/tmp/locksmith-fix-${svc}.command"
+OPEOF
         chmod +x "$opener"
-        items="${items}
---🔄 Fix: ${fix} | bash=${opener} terminal=false refresh=true"
+        if [ "$status" = "ok" ]; then
+            items="${items}
+--🔄 Refresh Auth: ${fix} | bash=${opener} terminal=false"
+        else
+            items="${items}
+--🔄 Fix: ${fix} | bash=${opener} terminal=false"
+        fi
     fi
 
     items="${items}
